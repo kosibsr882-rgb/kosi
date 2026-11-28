@@ -1,3 +1,4 @@
+
 import 'dotenv/config';
 import express from 'express';
 import nodemailer from 'nodemailer';
@@ -10,374 +11,425 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SITE_PASSWORD = process.env.SITE_PASSWORD || 'Y##';
-const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || '1x0000000000000000000000000000000AA';
 
-const globalSession = { stopRequested: false };
-const poolMap = new Map();
+const SITE_PASSWORD = process.env.SITE_PASSWORD || '';
+const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || '';
 
-// Express Configuration
+let stopRequested = false;
+
+// Express setup
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-/* ==========================================================================
-   TURNSTILE BOT PROTECTION VERIFICATION
-   ========================================================================== */
-async function verifyTurnstileToken(token, remoteIp) {
-  if (!token || TURNSTILE_SECRET_KEY.startsWith('1x0000000000000000000000000000000AA')) {
-    return true;
-  }
+// Home page
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// Turnstile verification
+async function verifyTurnstile(token, ip) {
+  if (!TURNSTILE_SECRET_KEY) return true;
+  if (!token) return false;
 
   try {
-    const formData = new URLSearchParams();
-    formData.append('secret', TURNSTILE_SECRET_KEY);
-    formData.append('response', token);
-    if (remoteIp) formData.append('remoteip', remoteIp);
+    const data = new URLSearchParams();
+    data.append('secret', TURNSTILE_SECRET_KEY);
+    data.append('response', token);
 
-    const result = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
-      body: formData,
-      headers: { 'content-type': 'application/x-www-form-urlencoded' }
-    });
-    const outcome = await result.json();
-    return outcome.success === true;
-  } catch (error) {
+    if (ip) data.append('remoteip', ip);
+
+    const response = await fetch(
+      'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      {
+        method: 'POST',
+        body: data
+      }
+    );
+
+    const result = await response.json();
+    return result.success === true;
+  } catch {
     return false;
   }
 }
 
-/* ==========================================================================
-   GMAIL TLS TRANSPORTER POOL (Port 587 STARTTLS)
-   ========================================================================== */
-function getPort587Transporter(email, appPassword) {
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanPass = appPassword.replace(/\s+/g, '').trim();
-  const key = `inbox_pro_${cleanEmail}_${cleanPass}`;
-
-  if (!poolMap.has(key)) {
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false, // Standard RFC STARTTLS
-      requireTLS: true,
-      auth: {
-        user: cleanEmail,
-        pass: cleanPass
-      },
-      pool: true,
-      maxConnections: 3, // Synchronized 3-Batch Processing
-      maxMessages: 1000,
-      socketTimeout: 35000,
-      connectionTimeout: 35000
-    });
-    poolMap.set(key, transporter);
-  }
-  return poolMap.get(key);
-}
-
-/* ==========================================================================
-   ZERO-WIDTH SHIELD (Masks High-Risk Keywords From Bayesian Filters)
-   ========================================================================== */
-const SENSITIVE_WORDS = [
-  'screenshot', 'screenshots', 'report', 'reports', 'seo', 'details',
-  'quote', 'quotes', 'information', 'audit', 'ranking', '1st page',
-  'first page', 'traffic', 'proposal', 'price', 'pricing', 'guarantee',
-  'free', 'deal', 'offer', 'urgent', 'leads', 'cheap', 'cost'
-];
-
-function applyKeywordFilterShield(text) {
-  if (!text) return '';
-  let shielded = String(text);
-
-  SENSITIVE_WORDS.forEach(word => {
-    const regex = new RegExp(`\\b(${word})\\b`, 'gi');
-    shielded = shielded.replace(regex, (match) => {
-      if (match.length >= 2) {
-        return match.slice(0, 1) + '&zwnj;' + match.slice(1);
-      }
-      return match;
-    });
+// Create Gmail transporter
+function createTransporter(email, appPassword) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 587,
+    secure: false,
+    requireTLS: true,
+    auth: {
+      user: email.trim().toLowerCase(),
+      pass: appPassword.replace(/\s/g, '')
+    },
+    connectionTimeout: 30000,
+    socketTimeout: 35000
   });
-
-  return shielded;
 }
 
-/* ==========================================================================
-   RECIPIENT NORMALIZATION & ADVANCED SPINTAX ENGINE
-   ========================================================================== */
-function parseRecipientData(input) {
+// Recipient parser
+function parseRecipient(input) {
   let email = '';
-  let rawName = '';
+  let name = '';
 
   if (typeof input === 'object' && input !== null) {
     email = (input.email || input.recipient || '').trim();
-    rawName = (input.name || input.fullName || input.first_name || '').trim();
+    name = (
+      input.name ||
+      input.fullName ||
+      input.first_name ||
+      ''
+    ).trim();
   } else if (typeof input === 'string') {
-    const str = input.trim();
-    const angleMatch = str.match(/^(?:"?([^"]*)"?\s)?<([^>]+)>$/);
-    if (angleMatch) {
-      rawName = angleMatch[1] ? angleMatch[1].trim() : '';
-      email = angleMatch[2].trim();
-    } else if (str.includes(',')) {
-      const parts = str.split(',');
+    const value = input.trim();
+
+    const match = value.match(/^(?:"?([^"]*)"?\s)?<([^>]+)>$/);
+
+    if (match) {
+      name = (match[1] || '').trim();
+      email = match[2].trim();
+    } else if (value.includes(',')) {
+      const parts = value.split(',');
+
       if (parts[0].includes('@')) {
         email = parts[0].trim();
-        rawName = parts[1].trim();
+        name = parts.slice(1).join(',').trim();
       } else {
-        rawName = parts[0].trim();
+        name = parts[0].trim();
         email = parts[1].trim();
       }
     } else {
-      email = str;
+      email = value;
     }
   }
 
-  if (!rawName && email.includes('@')) {
-    const prefix = email.split('@')[0];
-    rawName = prefix.replace(/[0-9_.-]/g, ' ').trim();
+  if (!name && email.includes('@')) {
+    name = email.split('@')[0].replace(/[0-9_.-]/g, ' ');
   }
 
-  const formattedName = rawName
-    ? rawName.split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ')
-    : '';
-
-  const firstName = formattedName ? formattedName.split(' ')[0] : '';
-  const domain = email.includes('@') ? email.split('@')[1] : '';
+  name = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(word =>
+      word.charAt(0).toUpperCase() +
+      word.slice(1).toLowerCase()
+    )
+    .join(' ');
 
   return {
     email: email.toLowerCase(),
-    name: formattedName,
-    firstName: firstName,
-    domain: domain
+    name,
+    firstName: name.split(' ')[0] || '',
+    domain: email.includes('@') ? email.split('@')[1] : ''
   };
 }
 
+// Spintax
 function parseSpintax(text) {
   if (!text) return '';
-  let spun = String(text);
-  const regex = /\{([^{}]+)\}/s;
-  let iterations = 0;
 
-  while (regex.test(spun) && iterations < 35) {
-    spun = spun.replace(regex, (_, choices) => {
-      if (!choices.includes('|')) return choices;
+  let result = String(text);
+  const regex = /\{([^{}]+)\}/;
+
+  let count = 0;
+
+  while (regex.test(result) && count < 35) {
+    result = result.replace(regex, (_, choices) => {
       const options = choices.split('|');
-      const pick = options[Math.floor(Math.random() * options.length)];
-      return pick ? pick.trim() : '';
+
+      return options[
+        Math.floor(Math.random() * options.length)
+      ].trim();
     });
-    iterations++;
+
+    count++;
   }
-  return spun.replace(/[\{\}]/g, '').trim();
+
+  return result.replace(/[{}]/g, '').trim();
 }
 
-function personalizeContent(template, recipient) {
+// Personalization
+function personalize(template, recipient) {
   if (!template) return '';
+
   let content = parseSpintax(template);
 
-  const displayName = recipient.name || recipient.firstName || 'there';
-  const displayFirstName = recipient.firstName || displayName;
-
-  content = content.replace(/{Name}/gi, displayName);
-  content = content.replace(/{FirstName}/gi, displayFirstName);
-  content = content.replace(/{First_Name}/gi, displayFirstName);
+  content = content.replace(/{Name}/gi, recipient.name || 'there');
+  content = content.replace(/{FirstName}/gi, recipient.firstName || 'there');
+  content = content.replace(/{First_Name}/gi, recipient.firstName || 'there');
   content = content.replace(/{Email}/gi, recipient.email);
   content = content.replace(/{Domain}/gi, recipient.domain);
 
   return content;
 }
 
-function createCleanPlainText(text) {
-  if (!text) return '';
-  return text
+// Basic HTML to text conversion
+function cleanPlainText(html) {
+  return String(html || '')
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<br\s*[\/]?>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n\n')
     .replace(/<\/div>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&zwnj;/g, '')
+    .replace(/<[^>]*>/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
-    .replace(/\n\s*\n/g, '\n\n')
     .trim();
 }
 
-/* ==========================================================================
-   API ROUTES
-   ========================================================================== */
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
-
+// Authentication
 app.post('/api/auth', (req, res) => {
   const { password } = req.body;
-  if (password === SITE_PASSWORD) return res.json({ success: true, message: 'Authorized' });
-  return res.status(401).json({ success: false, message: 'Unauthorized Password' });
+
+  if (SITE_PASSWORD && password === SITE_PASSWORD) {
+    return res.json({
+      success: true,
+      message: 'Authorized'
+    });
+  }
+
+  return res.status(401).json({
+    success: false,
+    message: 'Unauthorized Password'
+  });
 });
 
+// Verify Gmail account
 app.post('/api/verify', async (req, res) => {
   const { email, appPassword, cfToken } = req.body;
-  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
   if (!email || !appPassword) {
-    return res.status(400).json({ success: false, message: 'Credentials required' });
+    return res.status(400).json({
+      success: false,
+      message: 'Email and App Password required'
+    });
   }
 
-  if (cfToken) {
-    const isHuman = await verifyTurnstileToken(cfToken, clientIp);
-    if (!isHuman) {
-      return res.status(403).json({ success: false, message: 'Security Verification Failed' });
-    }
+  const isHuman = await verifyTurnstile(
+    cfToken,
+    req.ip
+  );
+
+  if (!isHuman) {
+    return res.status(403).json({
+      success: false,
+      message: 'Security verification failed'
+    });
   }
+
+  let transporter;
 
   try {
-    const transporter = getPort587Transporter(email, appPassword);
+    transporter = createTransporter(email, appPassword);
+
     await transporter.verify();
-    return res.json({ success: true, message: 'SMTP verified successfully' });
+
+    return res.json({
+      success: true,
+      message: 'SMTP verified successfully'
+    });
+
   } catch (error) {
     return res.status(401).json({
       success: false,
-      message: error.message || 'SMTP Auth Failed. Check 16-char App Password.'
+      message: error.message || 'SMTP verification failed'
     });
+
+  } finally {
+    if (transporter) transporter.close();
   }
 });
 
-/* ==========================================================================
-   PRIMARY INBOX STREAMING DISPATCH ROUTE (3-BATCH ENGINE)
-   ========================================================================== */
+// Send emails with live progress
 app.post('/api/send-stream', async (req, res) => {
+  const {
+    email,
+    appPassword,
+    senderName,
+    subject,
+    messageBody,
+    recipients,
+    cfToken
+  } = req.body;
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
 
-  const { email, appPassword, senderName, subject, messageBody, recipients, cfToken } = req.body;
-  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  const sendEvent = (data) => {
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    }
+  };
 
-  if (!email || !appPassword || !Array.isArray(recipients) || recipients.length === 0) {
-    res.write(`data: ${JSON.stringify({ success: false, error: 'Invalid Request Data' })}\n\n`);
+  if (
+    !email ||
+    !appPassword ||
+    !Array.isArray(recipients) ||
+    recipients.length === 0 ||
+    recipients.length > 100
+  ) {
+    sendEvent({
+      success: false,
+      error: 'Invalid request or recipient limit exceeded (maximum 100)'
+    });
+
     res.end();
     return;
   }
 
-  if (cfToken) {
-    const isHuman = await verifyTurnstileToken(cfToken, clientIp);
-    if (!isHuman) {
-      res.write(`data: ${JSON.stringify({ success: false, error: 'Turnstile Verification Failed' })}\n\n`);
-      res.end();
-      return;
-    }
-  }
+  const isHuman = await verifyTurnstile(
+    cfToken,
+    req.ip
+  );
 
-  const cleanEmail = email.toLowerCase().trim();
-  const cleanSenderName = (senderName || '').replace(/["\r\n]/g, '').trim();
-  globalSession.stopRequested = false;
-
-  const keepAlivePing = setInterval(() => {
-    try { res.write(': keep-alive\n\n'); } catch {}
-  }, 4000);
-
-  const transporter = getPort587Transporter(email, appPassword);
-  const BATCH_SIZE = 3; // 3 Parallel Emails
-
-  for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-    if (globalSession.stopRequested) {
-      res.write(`data: ${JSON.stringify({ success: false, error: 'Stopped by User' })}\n\n`);
-      break;
-    }
-
-    const batch = recipients.slice(i, i + BATCH_SIZE);
-
-    const sendPromises = batch.map(async (rawRecipient, idx) => {
-      const recipient = parseRecipientData(rawRecipient);
-      if (!recipient.email) return { success: false, recipient: '', error: 'Invalid Email' };
-
-      try {
-        if (idx > 0) {
-          // Micro-stagger inside 3-batch (200ms - 350ms) to defeat rate limits
-          await new Promise(resolve => setTimeout(resolve, Math.floor(200 + Math.random() * 150)));
-        }
-
-        const personalizedSubject = personalizeContent(subject, recipient);
-        const personalizedBody = personalizeContent(messageBody, recipient);
-        const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
-
-        let cleanBodyText = isHtml
-          ? personalizedBody
-          : personalizedBody.replace(/\n/g, '<br>');
-
-        // Apply invisible keyword protection
-        cleanBodyText = applyKeywordFilterShield(cleanBodyText);
-
-        // Outlook: 16.5px (12.5pt) | Gmail: 15px | 1-line top margin gap
-        const formattedHtml = `
-        <!--[if mso]>
-        <style type="text/css">
-          body, table, td, p, div, span { font-size: 16.5px !important; font-family: Calibri, 'Segoe UI', Arial, sans-serif !important; line-height: 1.7 !important; }
-        </style>
-        <div style="margin-top: 18px; line-height: 1.7;">
-        <![endif]-->
-        <div dir="ltr" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 15px; color: #0f172a; line-height: 1.65; margin-top: 16px; padding-top: 2px;">
-          ${cleanBodyText}
-        </div>
-        <!--[if mso]>
-        </div>
-        <![endif]-->`;
-
-        const plainTextFormatted = `\n\n${createCleanPlainText(personalizedBody)}`;
-
-        // Authentic RFC 5322 Standard Payload (Quoted-Printable for Zero Spam Flags)
-        const mailOptions = {
-          from: cleanSenderName ? `"${cleanSenderName}" <${cleanEmail}>` : cleanEmail,
-          to: recipient.name ? `"${recipient.name}" <${recipient.email}>` : recipient.email,
-          replyTo: cleanEmail,
-          date: new Date(),
-          subject: personalizedSubject || 'No Subject',
-          html: formattedHtml,
-          text: plainTextFormatted,
-          textEncoding: 'quoted-printable',
-          encoding: 'utf-8'
-        };
-
-        await transporter.sendMail(mailOptions);
-        return { success: true, recipient: recipient.email, name: recipient.name };
-
-      } catch (err) {
-        return { success: false, recipient: recipient.email, error: err.message };
-      }
+  if (!isHuman) {
+    sendEvent({
+      success: false,
+      error: 'Security verification failed'
     });
 
-    const results = await Promise.allSettled(sendPromises);
+    res.end();
+    return;
+  }
 
-    for (const resItem of results) {
-      if (resItem.status === 'fulfilled' && resItem.value.recipient) {
-        res.write(`data: ${JSON.stringify(resItem.value)}\n\n`);
+  let transporter;
+
+  stopRequested = false;
+
+  const keepAlive = setInterval(() => {
+    if (!res.destroyed && !res.writableEnded) {
+      res.write(': keep-alive\n\n');
+    }
+  }, 15000);
+
+  res.on('close', () => {
+    stopRequested = true;
+  });
+
+  try {
+    transporter = createTransporter(email, appPassword);
+
+    await transporter.verify();
+
+    const cleanSenderName = (senderName || '')
+      .replace(/["\r\n]/g, '')
+      .trim();
+
+    for (const rawRecipient of recipients) {
+
+      if (stopRequested) {
+        sendEvent({
+          success: false,
+          error: 'Stopped by user'
+        });
+        break;
+      }
+
+      const recipient = parseRecipient(rawRecipient);
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient.email)) {
+        sendEvent({
+          success: false,
+          recipient: recipient.email,
+          error: 'Invalid email address'
+        });
+        continue;
+      }
+
+      try {
+        const personalizedSubject = personalize(
+          subject,
+          recipient
+        );
+
+        const personalizedBody = personalize(
+          messageBody,
+          recipient
+        );
+
+        const isHtml = /<[a-z][\s\S]*>/i.test(personalizedBody);
+
+        const html = isHtml
+          ? personalizedBody
+          : personalizedBody
+              .replace(/&/g, '&amp;')
+              .replace(/</g, '&lt;')
+              .replace(/>/g, '&gt;')
+              .replace(/\n/g, '<br>');
+
+        await transporter.sendMail({
+          from: cleanSenderName
+            ? `"${cleanSenderName}" <${email}>`
+            : email,
+
+          to: recipient.email,
+          replyTo: email,
+
+          subject: personalizedSubject || 'No Subject',
+
+          html,
+
+          text: isHtml
+            ? cleanPlainText(personalizedBody)
+            : personalizedBody,
+
+          encoding: 'utf-8'
+        });
+
+        sendEvent({
+          success: true,
+          recipient: recipient.email,
+          name: recipient.name
+        });
+
+      } catch (error) {
+        sendEvent({
+          success: false,
+          recipient: recipient.email,
+          error: error.message
+        });
       }
     }
 
-    if (i + BATCH_SIZE < recipients.length) {
-      // Natural pacing interval (1.8s - 2.8s) between 3-batches
-      const safeBatchDelay = Math.floor(1800 + Math.random() * 1000);
-      await new Promise(resolve => setTimeout(resolve, safeBatchDelay));
+  } catch (error) {
+    sendEvent({
+      success: false,
+      error: error.message
+    });
+
+  } finally {
+    clearInterval(keepAlive);
+
+    if (transporter) transporter.close();
+
+    if (!res.destroyed && !res.writableEnded) {
+      res.write('data: [DONE]\n\n');
+      res.end();
     }
   }
-
-  clearInterval(keepAlivePing);
-  res.write('data: [DONE]\n\n');
-  res.end();
 });
 
+// Stop sending
 app.post('/api/stop', (req, res) => {
-  globalSession.stopRequested = true;
-  res.json({ success: true, message: 'Sending process stopped' });
+  stopRequested = true;
+
+  res.json({
+    success: true,
+    message: 'Sending process stopped'
+  });
 });
 
+// Start server
 app.listen(PORT, () => {
-  console.log(`🚀 Mailer server running on port ${PORT}`);
+  console.log(`Mailer server running on port ${PORT}`);
 });
 
 export default app;
