@@ -1,3 +1,4 @@
+
 import 'dotenv/config';
 import express from 'express';
 import nodemailer from 'nodemailer';
@@ -13,23 +14,30 @@ const __dirname = path.dirname(__filename);
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+const MAX_RECIPIENTS = 10;
+const CONCURRENCY = 2;
+const MAX_RETRIES = 2;
+
 function createTransport(email, password) {
   return nodemailer.createTransport({
     host: 'smtp.gmail.com',
     port: 587,
     secure: false,
     requireTLS: true,
+
+    pool: true,
+    maxConnections: CONCURRENCY,
+    maxMessages: 100,
+
     auth: {
       user: email.trim(),
       pass: password.replace(/\s/g, '')
     },
+
     connectionTimeout: 20000,
+    greetingTimeout: 15000,
     socketTimeout: 30000
   });
-}
-
-function wait(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function clean(value) {
@@ -54,6 +62,38 @@ function personalize(text, recipient) {
   return String(text || '')
     .replaceAll('{Name}', recipient.name || 'there')
     .replaceAll('{Email}', recipient.email);
+}
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+async function sendWithRetry(transporter, mailOptions) {
+  let lastError;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      return await transporter.sendMail(mailOptions);
+    } catch (error) {
+      lastError = error;
+
+      const temporary =
+        error.responseCode >= 400 &&
+        error.responseCode < 500;
+
+      if (!temporary || attempt === MAX_RETRIES) {
+        break;
+      }
+
+      await wait(1000 * (attempt + 1));
+    }
+  }
+
+  throw lastError;
 }
 
 // Gmail verification
@@ -113,24 +153,24 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
-  if (!Array.isArray(recipients) || recipients.length === 0) {
+  if (!Array.isArray(recipients) ||
+      recipients.length === 0) {
     return res.status(400).json({
       success: false,
       error: 'Recipients are required'
     });
   }
 
-  // Conservative request limit
-  if (recipients.length > 10) {
+  if (recipients.length > MAX_RECIPIENTS) {
     return res.status(400).json({
       success: false,
-      error: 'Maximum 10 recipients per request'
+      error: `Maximum ${MAX_RECIPIENTS} recipients per request`
     });
   }
 
   const validRecipients = recipients
     .map(normalizeRecipient)
-    .filter(r => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email));
+    .filter(r => isValidEmail(r.email));
 
   if (!validRecipients.length) {
     return res.status(400).json({
@@ -140,62 +180,69 @@ app.post('/api/send', async (req, res) => {
   }
 
   const transporter = createTransport(email, appPassword);
-
   const results = [];
 
   try {
     await transporter.verify();
 
-    for (let i = 0; i < validRecipients.length; i++) {
-      const recipient = validRecipients[i];
+    // Controlled concurrency
+    let nextIndex = 0;
 
-      const personalizedSubject =
-        personalize(subject, recipient);
+    async function worker() {
+      while (nextIndex < validRecipients.length) {
+        const index = nextIndex++;
+        const recipient = validRecipients[index];
 
-      const personalizedBody =
-        personalize(messageBody, recipient);
+        const personalizedSubject =
+          personalize(subject, recipient);
 
-      try {
-        await transporter.sendMail({
-          from: senderName
-            ? `"${senderName.replace(/["\r\n]/g, '')}" <${email}>`
-            : email,
+        const personalizedBody =
+          personalize(messageBody, recipient);
 
-          to: recipient.email,
+        try {
+          await sendWithRetry(transporter, {
+            from: senderName
+              ? `"${senderName.replace(/["\r\n]/g, '')}" <${email}>`
+              : email,
 
-          replyTo: email,
+            to: recipient.email,
+            replyTo: email,
+            subject: personalizedSubject,
 
-          subject: personalizedSubject,
+            text: isHtml
+              ? personalizedBody.replace(/<[^>]*>/g, ' ')
+              : personalizedBody,
 
-          text: isHtml
-            ? personalizedBody.replace(/<[^>]*>/g, ' ')
-            : personalizedBody,
+            ...(isHtml
+              ? { html: personalizedBody }
+              : {})
+          });
 
-          ...(isHtml
-            ? { html: personalizedBody }
-            : {})
-        });
+          results[index] = {
+            success: true,
+            recipient: recipient.email
+          };
 
-        results.push({
-          success: true,
-          recipient: recipient.email
-        });
-
-      } catch (error) {
-        results.push({
-          success: false,
-          recipient: recipient.email,
-          error: error.message
-        });
-      }
-
-      // Pace delivery and avoid rapid bursts
-      if (i < validRecipients.length - 1) {
-        await wait(2000);
+        } catch (error) {
+          results[index] = {
+            success: false,
+            recipient: recipient.email,
+            error: error.message
+          };
+        }
       }
     }
 
-    const sent = results.filter(r => r.success).length;
+    const workerCount = Math.min(
+      CONCURRENCY,
+      validRecipients.length
+    );
+
+    await Promise.all(
+      Array.from({ length: workerCount }, () => worker())
+    );
+
+    const sent = results.filter(r => r?.success).length;
 
     return res.json({
       success: true,
@@ -218,7 +265,9 @@ app.post('/api/send', async (req, res) => {
 });
 
 app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  res.sendFile(
+    path.join(__dirname, 'public', 'index.html')
+  );
 });
 
 app.listen(PORT, () => {
