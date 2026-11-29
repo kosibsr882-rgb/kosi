@@ -1,93 +1,93 @@
-
-import "dotenv/config";
-import express from "express";
-import nodemailer from "nodemailer";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import 'dotenv/config';
+import express from 'express';
+import nodemailer from 'nodemailer';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
 const app = express();
+const PORT = process.env.PORT || 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = process.env.PORT || 3000;
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
 
-// Middleware
-app.use(express.json({ limit: "1mb" }));
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static(path.join(__dirname, "public")));
-
-// Email validation
-function isValidEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-}
-
-// Personalization
-function personalize(text, recipient) {
-  return String(text || "")
-    .replace(/\{Name\}/gi, recipient.name || "there")
-    .replace(/\{Email\}/gi, recipient.email);
-}
-
-// Home page
-app.get("/", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "index.html"));
-});
-
-// Health check
-app.get("/api/health", (req, res) => {
-  res.json({
-    success: true,
-    message: "Gmail Mailer Server Running"
-  });
-});
-
-// Verify Gmail SMTP
-app.post("/api/verify", async (req, res) => {
-  const { email, appPassword } = req.body || {};
-
-  if (!email || !appPassword || !isValidEmail(email)) {
-    return res.status(400).json({
-      success: false,
-      message: "Valid Gmail and App Password required"
-    });
-  }
-
-  const transporter = nodemailer.createTransport({
-    host: "smtp.gmail.com",
+function createTransport(email, password) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
     port: 587,
     secure: false,
     requireTLS: true,
     auth: {
-      user: email.trim().toLowerCase(),
-      pass: appPassword.replace(/\s+/g, "")
+      user: email.trim(),
+      pass: password.replace(/\s/g, '')
     },
     connectionTimeout: 20000,
-    greetingTimeout: 20000,
     socketTimeout: 30000
   });
+}
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function clean(value) {
+  return String(value || '').trim();
+}
+
+function normalizeRecipient(item) {
+  if (typeof item === 'string') {
+    return {
+      name: '',
+      email: item.trim()
+    };
+  }
+
+  return {
+    name: clean(item.name),
+    email: clean(item.email || item.recipient)
+  };
+}
+
+function personalize(text, recipient) {
+  return String(text || '')
+    .replaceAll('{Name}', recipient.name || 'there')
+    .replaceAll('{Email}', recipient.email);
+}
+
+// Gmail verification
+app.post('/api/verify', async (req, res) => {
+  const { email, appPassword } = req.body;
+
+  if (!email || !appPassword) {
+    return res.status(400).json({
+      success: false,
+      message: 'Gmail and App Password required'
+    });
+  }
+
+  const transporter = createTransport(email, appPassword);
 
   try {
     await transporter.verify();
 
     return res.json({
       success: true,
-      message: "Gmail SMTP verified successfully"
+      message: 'Gmail SMTP verified successfully'
     });
-
   } catch (error) {
     return res.status(401).json({
       success: false,
-      message: error.message || "Gmail SMTP verification failed"
+      message: error.message
     });
-
   } finally {
     transporter.close();
   }
 });
 
-// Send emails
-app.post("/api/send", async (req, res) => {
+// Email sending
+app.post('/api/send', async (req, res) => {
   const {
     email,
     appPassword,
@@ -97,130 +97,88 @@ app.post("/api/send", async (req, res) => {
     recipients,
     isHtml,
     consent
-  } = req.body || {};
+  } = req.body;
 
-  // Validate request
-  if (
-    !email ||
-    !appPassword ||
-    !subject ||
-    !messageBody ||
-    !Array.isArray(recipients) ||
-    recipients.length === 0
-  ) {
+  if (!email || !appPassword || !subject || !messageBody) {
     return res.status(400).json({
       success: false,
-      error: "Please complete all required fields"
-    });
-  }
-
-  if (!isValidEmail(email)) {
-    return res.status(400).json({
-      success: false,
-      error: "Invalid sender email"
+      error: 'All fields are required'
     });
   }
 
   if (consent !== true) {
     return res.status(400).json({
       success: false,
-      error: "Recipient consent confirmation required"
+      error: 'Recipient consent is required'
     });
   }
 
+  if (!Array.isArray(recipients) || recipients.length === 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'Recipients are required'
+    });
+  }
+
+  // Conservative request limit
   if (recipients.length > 10) {
     return res.status(400).json({
       success: false,
-      error: "Maximum 10 recipients per request"
+      error: 'Maximum 10 recipients per request'
     });
   }
 
-  const cleanEmail = email.trim().toLowerCase();
+  const validRecipients = recipients
+    .map(normalizeRecipient)
+    .filter(r => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email));
 
-  const transporter = nodemailer.createTransport({
-    host: "smtp.gmail.com",
-    port: 587,
-    secure: false,
-    requireTLS: true,
-    auth: {
-      user: cleanEmail,
-      pass: appPassword.replace(/\s+/g, "")
-    },
-    connectionTimeout: 20000,
-    greetingTimeout: 20000,
-    socketTimeout: 30000
-  });
+  if (!validRecipients.length) {
+    return res.status(400).json({
+      success: false,
+      error: 'No valid email addresses found'
+    });
+  }
+
+  const transporter = createTransport(email, appPassword);
 
   const results = [];
 
   try {
     await transporter.verify();
 
-    for (const item of recipients) {
-      const recipient = typeof item === "string"
-        ? {
-            name: "",
-            email: item.trim()
-          }
-        : {
-            name: String(item?.name || "").trim(),
-            email: String(item?.email || "").trim()
-          };
+    for (let i = 0; i < validRecipients.length; i++) {
+      const recipient = validRecipients[i];
 
-      if (!isValidEmail(recipient.email)) {
-        results.push({
-          success: false,
-          recipient: recipient.email,
-          error: "Invalid recipient email"
-        });
+      const personalizedSubject =
+        personalize(subject, recipient);
 
-        continue;
-      }
+      const personalizedBody =
+        personalize(messageBody, recipient);
 
       try {
-        const personalizedSubject = personalize(
-          subject,
-          recipient
-        );
-
-        const personalizedBody = personalize(
-          messageBody,
-          recipient
-        );
-
-        const mailOptions = {
-          from: {
-            name: String(senderName || "")
-              .replace(/[\r\n"]/g, "")
-              .slice(0, 100),
-            address: cleanEmail
-          },
+        await transporter.sendMail({
+          from: senderName
+            ? `"${senderName.replace(/["\r\n]/g, '')}" <${email}>`
+            : email,
 
           to: recipient.email,
 
-          replyTo: cleanEmail,
+          replyTo: email,
 
           subject: personalizedSubject,
 
           text: isHtml
-            ? personalizedBody.replace(/<[^>]*>/g, " ")
+            ? personalizedBody.replace(/<[^>]*>/g, ' ')
             : personalizedBody,
 
-          headers: {
-            "X-Application": "Gmail Mailer"
-          }
-        };
-
-        if (isHtml === true) {
-          mailOptions.html = personalizedBody;
-        }
-
-        const info = await transporter.sendMail(mailOptions);
+          ...(isHtml
+            ? { html: personalizedBody }
+            : {})
+        });
 
         results.push({
           success: true,
-          recipient: recipient.email,
-          messageId: info.messageId
+          recipient: recipient.email
         });
 
       } catch (error) {
@@ -230,26 +188,28 @@ app.post("/api/send", async (req, res) => {
           error: error.message
         });
       }
+
+      // Pace delivery and avoid rapid bursts
+      if (i < validRecipients.length - 1) {
+        await wait(2000);
+      }
     }
 
-    const sent = results.filter(
-      item => item.success
-    ).length;
-
-    const failed = results.length - sent;
+    const sent = results.filter(r => r.success).length;
 
     return res.json({
       success: true,
       total: results.length,
       sent,
-      failed,
+      failed: results.length - sent,
       results
     });
 
   } catch (error) {
-    return res.status(401).json({
+    return res.status(500).json({
       success: false,
-      error: error.message || "SMTP connection failed"
+      error: error.message,
+      results
     });
 
   } finally {
@@ -257,11 +217,12 @@ app.post("/api/send", async (req, res) => {
   }
 });
 
-// Vercel serverless export
-if (process.env.VERCEL !== "1") {
-  app.listen(PORT, () => {
-    console.log(`Mailer running on port ${PORT}`);
-  });
-}
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.listen(PORT, () => {
+  console.log(`Mailer running on port ${PORT}`);
+});
 
 export default app;
