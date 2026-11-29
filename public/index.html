@@ -1,0 +1,360 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bulk Email Sender</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">M</span>
+    Bulk Email Sender
+  </div>
+  <span class="smtp-label">Gmail SMTP</span>
+</header>
+
+<main class="layout">
+
+  <section class="card composer">
+    <div class="eyebrow">MESSAGE BUILDER</div>
+
+    <div class="heading">
+      <h1>Compose email</h1>
+      <span class="pill">Gmail SMTP</span>
+    </div>
+
+    <div class="fields">
+
+      <label>
+        Sender Name
+        <input id="senderName" type="text"
+          placeholder="Your name or business">
+      </label>
+
+      <label>
+        Your Gmail
+        <input id="email" type="email"
+          placeholder="you@gmail.com">
+      </label>
+
+      <label>
+        App Password
+        <input id="appPassword" type="password"
+          placeholder="Gmail App Password">
+      </label>
+
+      <label>
+        Email Subject
+        <input id="subject" type="text"
+          placeholder="Email subject">
+      </label>
+
+    </div>
+
+    <label class="block-label">
+      Message body
+    </label>
+
+    <textarea id="messageBody"
+      class="message-box"
+      placeholder="Write your message here. Use {Name} and {Email} for personalization."></textarea>
+
+    <label class="check-row">
+      <input type="checkbox" id="isHtml">
+      Message body is HTML
+    </label>
+
+    <p class="hint">
+      Send only messages to recipients who have agreed
+      to receive your emails.
+    </p>
+
+    <div class="actions">
+      <button id="verifyButton" class="secondary">
+        Verify Gmail
+      </button>
+
+      <button id="sendButton" class="primary">
+        Send Emails
+      </button>
+    </div>
+
+    <div id="notice" class="notice">
+      Ready
+    </div>
+
+  </section>
+
+  <div class="right-column">
+
+    <section class="card">
+
+      <div class="heading">
+        <h2>♟ Recipients</h2>
+        <span id="recipientCount" class="pill">
+          0 found
+        </span>
+      </div>
+
+      <p class="hint">
+        Paste email addresses, one per line.
+        Optional format: Name, email@example.com
+      </p>
+
+      <textarea id="recipients"
+        class="recipient-box"
+        placeholder="Alex, alex@example.com&#10;sam@example.com"></textarea>
+
+      <label class="check-row">
+        <input type="checkbox" id="consent">
+        I confirm these recipients agreed to receive this email.
+      </label>
+
+    </section>
+
+    <section class="card monitor">
+
+      <div class="eyebrow">LIVE STATUS</div>
+
+      <div class="heading">
+        <h2>Progress monitor</h2>
+        <span id="statusPill" class="pill">Ready</span>
+      </div>
+
+      <div class="stats">
+
+        <div class="stat">
+          <span>TOTAL</span>
+          <strong id="totalCount">0</strong>
+        </div>
+
+        <div class="stat">
+          <span>SENT</span>
+          <strong id="sentCount">0</strong>
+        </div>
+
+        <div class="stat">
+          <span>FAILED</span>
+          <strong id="failedCount">0</strong>
+        </div>
+
+        <div class="stat">
+          <span>REMAINING</span>
+          <strong id="remainingCount">0</strong>
+        </div>
+
+      </div>
+
+      <div class="progress-track">
+        <div id="progressBar"></div>
+      </div>
+
+      <div id="results"></div>
+
+    </section>
+
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function getRecipients() {
+  return $("recipients").value
+    .split(/[\n;]+/)
+    .map(x => x.trim())
+    .filter(Boolean)
+    .map(line => {
+      const comma = line.indexOf(",");
+
+      if (comma !== -1) {
+        return {
+          name: line.slice(0, comma).trim(),
+          email: line.slice(comma + 1).trim()
+        };
+      }
+
+      return {
+        name: "",
+        email: line
+      };
+    });
+}
+
+function notice(message, type = "") {
+  $("notice").textContent = message;
+  $("notice").className = "notice " + type;
+}
+
+function busy(value) {
+  $("sendButton").disabled = value;
+  $("verifyButton").disabled = value;
+}
+
+$("recipients").addEventListener("input", () => {
+  $("recipientCount").textContent =
+    getRecipients().length + " found";
+});
+
+// Verify Gmail
+$("verifyButton").addEventListener("click", async () => {
+  const email = $("email").value.trim();
+  const appPassword = $("appPassword").value.trim();
+
+  if (!email || !appPassword) {
+    return notice("Enter Gmail and App Password.", "error");
+  }
+
+  busy(true);
+  notice("Verifying Gmail SMTP...");
+
+  try {
+    const response = await fetch("/api/verify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        email,
+        appPassword
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.message || "Verification failed");
+    }
+
+    notice(data.message, "success");
+    $("statusPill").textContent = "Verified";
+
+  } catch (error) {
+    notice(error.message, "error");
+    $("statusPill").textContent = "Error";
+
+  } finally {
+    busy(false);
+  }
+});
+
+// Send Emails
+$("sendButton").addEventListener("click", async () => {
+
+  const recipients = getRecipients();
+
+  const email = $("email").value.trim();
+  const appPassword = $("appPassword").value.trim();
+  const senderName = $("senderName").value.trim();
+  const subject = $("subject").value.trim();
+  const messageBody = $("messageBody").value;
+  const isHtml = $("isHtml").checked;
+  const consent = $("consent").checked;
+
+  if (!email || !appPassword || !subject ||
+      !messageBody.trim() || recipients.length === 0) {
+    return notice("Please complete all required fields.", "error");
+  }
+
+  if (!consent) {
+    return notice("Please confirm recipient consent.", "error");
+  }
+
+  if (recipients.length > 10) {
+    return notice("Maximum 10 recipients per request.", "error");
+  }
+
+  $("totalCount").textContent = recipients.length;
+  $("sentCount").textContent = 0;
+  $("failedCount").textContent = 0;
+  $("remainingCount").textContent = recipients.length;
+  $("progressBar").style.width = "0%";
+  $("results").replaceChildren();
+
+  $("statusPill").textContent = "Sending";
+
+  busy(true);
+  notice("Connecting to Gmail...");
+
+  try {
+
+    const response = await fetch("/api/send", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        email,
+        appPassword,
+        senderName,
+        subject,
+        messageBody,
+        recipients,
+        isHtml,
+        consent
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || "Sending failed");
+    }
+
+    let sent = 0;
+    let failed = 0;
+
+    for (const result of data.results) {
+
+      if (result.success) {
+        sent++;
+      } else {
+        failed++;
+      }
+
+      $("sentCount").textContent = sent;
+      $("failedCount").textContent = failed;
+      $("remainingCount").textContent =
+        recipients.length - sent - failed;
+
+      $("progressBar").style.width =
+        ((sent + failed) / recipients.length * 100) + "%";
+
+      const row = document.createElement("div");
+
+      row.className = result.success
+        ? "result-row success"
+        : "result-row failed";
+
+      row.textContent =
+        (result.success ? "✓ " : "✕ ") +
+        result.recipient +
+        (result.error ? " — " + result.error : "");
+
+      $("results").appendChild(row);
+    }
+
+    $("statusPill").textContent = "Finished";
+
+    notice(
+      `Finished: ${sent} sent, ${failed} failed. Inbox placement is not guaranteed.`,
+      failed ? "warning" : "success"
+    );
+
+  } catch (error) {
+
+    $("statusPill").textContent = "Error";
+    notice(error.message, "error");
+
+  } finally {
+    busy(false);
+  }
+});
+</script>
+
+</body>
+</html>
