@@ -34,9 +34,9 @@ function createTransport(email, password) {
       pass: password.replace(/\s/g, '')
     },
 
-    connectionTimeout: 20000,
+    connectionTimeout: 10000,
     greetingTimeout: 15000,
-    socketTimeout: 30000
+    socketTimeout: 60000
   });
 }
 
