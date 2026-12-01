@@ -16,7 +16,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Sending configuration
 const MAX_RECIPIENTS = 10;
-const CONCURRENCY = 6;
+const CONCURRENCY = 2;
 const MAX_RETRIES = 2;
 const SEND_DELAY = 300;
 
