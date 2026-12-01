@@ -5,31 +5,30 @@ import nodemailer from 'nodemailer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const app = express();
+import { processEmails } from './worker.js';
 
+const app = express();
 const PORT = process.env.PORT || 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// ==========================================
-// CONFIGURATION
-// ==========================================
+// ======================================
+// SENDING CONFIGURATION
+// ======================================
 
-const MAX_RECIPIENTS = 30;
+const MAX_RECIPIENTS = 25;
 const CONCURRENCY = 3;
-const MAX_RETRIES = 2;
-
-// Shared SMTP pool rate: 3 messages per second
 const SMTP_RATE_LIMIT = 3;
 const SMTP_RATE_DELTA = 1000;
+const MAX_RETRIES = 2;
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ==========================================
+// ======================================
 // HELPERS
-// ==========================================
+// ======================================
 
 function clean(value) {
   return String(value ?? '').trim();
@@ -69,18 +68,17 @@ function normalizeRecipient(item) {
 function personalize(text, recipient, html = false) {
   const name = recipient.name || 'there';
 
-  const safeName = html ? escapeHtml(name) : name;
-  const safeEmail = html
-    ? escapeHtml(recipient.email)
-    : recipient.email;
-
   return String(text || '')
-    .replaceAll('{Name}', safeName)
-    .replaceAll('{Email}', safeEmail);
-}
-
-function wait(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+    .replaceAll(
+      '{Name}',
+      html ? escapeHtml(name) : name
+    )
+    .replaceAll(
+      '{Email}',
+      html
+        ? escapeHtml(recipient.email)
+        : recipient.email
+    );
 }
 
 function stripHtml(html) {
@@ -99,12 +97,12 @@ function stripHtml(html) {
     .trim();
 }
 
-// ==========================================
-// EMAIL STYLING
-// ==========================================
+// ======================================
+// EMAIL TEMPLATE
+// ======================================
 
 function createStyledEmail(content, styles = {}) {
-  const allowedFonts = [
+  const fonts = [
     'Arial, sans-serif',
     'Verdana, sans-serif',
     'Georgia, serif',
@@ -113,12 +111,12 @@ function createStyledEmail(content, styles = {}) {
     'Trebuchet MS, sans-serif'
   ];
 
-  const fontFamily = allowedFonts.includes(styles.fontFamily)
+  const fontFamily = fonts.includes(styles.fontFamily)
     ? styles.fontFamily
     : 'Arial, sans-serif';
 
-  const requestedSize = Number(styles.fontSize) || 16;
-  const fontSize = Math.min(24, Math.max(12, requestedSize));
+  const size = Number(styles.fontSize) || 16;
+  const fontSize = Math.min(24, Math.max(12, size));
 
   const textColor = /^#[0-9a-fA-F]{6}$/.test(styles.textColor || '')
     ? styles.textColor
@@ -145,7 +143,7 @@ function createStyledEmail(content, styles = {}) {
         body {
           margin: 0;
           padding: 20px;
-          background-color: ${backgroundColor};
+          background: ${backgroundColor};
           font-family: ${fontFamily};
           color: ${textColor};
           font-size: ${fontSize}px;
@@ -185,9 +183,9 @@ function createStyledEmail(content, styles = {}) {
   `;
 }
 
-// ==========================================
-// GMAIL SMTP TRANSPORTER
-// ==========================================
+// ======================================
+// GMAIL SMTP
+// ======================================
 
 function createTransport(email, password) {
   return nodemailer.createTransport({
@@ -196,12 +194,15 @@ function createTransport(email, password) {
     secure: false,
     requireTLS: true,
 
-    // Connection pooling
     pool: true,
+
+    // Maximum SMTP connections
     maxConnections: CONCURRENCY,
+
+    // Reuse connections
     maxMessages: 100,
 
-    // Shared sending rate limit
+    // Maximum 3 messages per 1000ms
     rateLimit: SMTP_RATE_LIMIT,
     rateDelta: SMTP_RATE_DELTA,
 
@@ -216,54 +217,9 @@ function createTransport(email, password) {
   });
 }
 
-// ==========================================
-// SMTP RETRY SYSTEM
-// ==========================================
-
-async function sendWithRetry(transporter, mailOptions) {
-  let lastError;
-
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      return await transporter.sendMail(mailOptions);
-    } catch (error) {
-      lastError = error;
-
-      const temporaryCodes = [
-        421,
-        450,
-        451,
-        452,
-        454
-      ];
-
-      const temporaryNetworkErrors = [
-        'ETIMEDOUT',
-        'ECONNECTION',
-        'ESOCKET',
-        'ECONNRESET',
-        'EAI_AGAIN'
-      ];
-
-      const isTemporary =
-        temporaryCodes.includes(Number(error.responseCode)) ||
-        temporaryNetworkErrors.includes(error.code);
-
-      if (!isTemporary || attempt === MAX_RETRIES) {
-        break;
-      }
-
-      // Exponential backoff
-      await wait(1000 * Math.pow(2, attempt));
-    }
-  }
-
-  throw lastError;
-}
-
-// ==========================================
-// GMAIL VERIFICATION API
-// ==========================================
+// ======================================
+// VERIFY GMAIL
+// ======================================
 
 app.post('/api/verify', async (req, res) => {
   const email = clean(req.body?.email);
@@ -285,25 +241,28 @@ app.post('/api/verify', async (req, res) => {
       success: true,
       message: 'Gmail SMTP verified successfully'
     });
+
   } catch (error) {
     return res.status(401).json({
       success: false,
       message: error.message
     });
+
   } finally {
     transporter.close();
   }
 });
 
-// ==========================================
-// EMAIL SENDING API
-// ==========================================
+// ======================================
+// SEND EMAIL API
+// ======================================
 
 app.post('/api/send', async (req, res) => {
   const data = req.body || {};
 
   const gmail = clean(data.email);
   const password = clean(data.appPassword);
+
   const senderName = clean(data.senderName)
     .replace(/["\r\n]/g, '');
 
@@ -330,7 +289,7 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
-  // Consent validation
+  // Consent required
   if (consent !== true) {
     return res.status(400).json({
       success: false,
@@ -352,10 +311,10 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
-  // Normalize recipients
+  // Normalize and validate recipients
   const validRecipients = recipients
     .map(normalizeRecipient)
-    .filter(r => isValidEmail(r.email));
+    .filter(recipient => isValidEmail(recipient.email));
 
   if (validRecipients.length === 0) {
     return res.status(400).json({
@@ -364,37 +323,26 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
-  // Remove duplicates
+  // Remove duplicate recipients
   const uniqueRecipients = [
     ...new Map(
-      validRecipients.map(r => [
-        r.email.toLowerCase(),
-        r
+      validRecipients.map(recipient => [
+        recipient.email.toLowerCase(),
+        recipient
       ])
     ).values()
   ];
 
   const transporter = createTransport(gmail, password);
 
-  const results = new Array(uniqueRecipients.length);
-
   try {
-    // Check SMTP connection
     await transporter.verify();
 
-    let nextIndex = 0;
-
-    // Controlled parallel workers
-    async function worker() {
-      while (true) {
-        const index = nextIndex++;
-
-        if (index >= uniqueRecipients.length) {
-          break;
-        }
-
-        const recipient = uniqueRecipients[index];
-
+    // Build each recipient's individual message
+    const report = await processEmails(
+      transporter,
+      uniqueRecipients,
+      (recipient) => {
         const personalizedSubject = personalize(
           subject,
           recipient
@@ -406,91 +354,49 @@ app.post('/api/send', async (req, res) => {
           isHtml
         );
 
-        let htmlContent;
+        const htmlContent = isHtml
+          ? createStyledEmail(personalizedBody, styles)
+          : createStyledEmail(
+              `<p>${escapeHtml(personalizedBody)
+                .replace(/\r?\n/g, '<br>')}</p>`,
+              styles
+            );
 
-        if (isHtml) {
-          htmlContent = createStyledEmail(
-            personalizedBody,
-            styles
-          );
-        } else {
-          htmlContent = createStyledEmail(
-            `<p>${escapeHtml(personalizedBody)
-              .replace(/\r?\n/g, '<br>')}</p>`,
-            styles
-          );
-        }
+        return {
+          from: senderName
+            ? `"${senderName}" <${gmail}>`
+            : gmail,
 
-        try {
-          const info = await sendWithRetry(transporter, {
-            from: senderName
-              ? `"${senderName}" <${gmail}>`
-              : gmail,
+          to: recipient.email,
+          replyTo: gmail,
 
-            to: recipient.email,
-            replyTo: gmail,
+          subject: personalizedSubject,
 
-            subject: personalizedSubject,
+          text: isHtml
+            ? stripHtml(personalizedBody)
+            : personalizedBody,
 
-            text: isHtml
-              ? stripHtml(personalizedBody)
-              : personalizedBody,
+          html: htmlContent,
 
-            html: htmlContent,
-
-            headers: {
-              'X-Mailer': 'Professional Email Sender'
-            }
-          });
-
-          results[index] = {
-            success: true,
-            recipient: recipient.email,
-            messageId: info.messageId
-          };
-
-        } catch (error) {
-          results[index] = {
-            success: false,
-            recipient: recipient.email,
-            error: error.message
-          };
-        }
+          headers: {
+            'X-Mailer': 'Professional Email Sender'
+          }
+        };
       }
-    }
-
-    const workerCount = Math.min(
-      CONCURRENCY,
-      uniqueRecipients.length
     );
-
-    await Promise.all(
-      Array.from(
-        { length: workerCount },
-        () => worker()
-      )
-    );
-
-    // Final report
-    const sent = results.filter(
-      result => result?.success
-    ).length;
-
-    const failed = results.length - sent;
 
     return res.status(200).json({
-      success: failed === 0,
-      total: results.length,
-      sent,
-      failed,
-      results
+      success: report.failed === 0,
+      total: report.total,
+      sent: report.sent,
+      failed: report.failed,
+      results: report.results
     });
 
   } catch (error) {
     return res.status(500).json({
       success: false,
-      error: error.message,
-      results
+      error: error.message
     });
 
   } finally {
@@ -498,9 +404,9 @@ app.post('/api/send', async (req, res) => {
   }
 });
 
-// ==========================================
+// ======================================
 // HOMEPAGE
-// ==========================================
+// ======================================
 
 app.get('/', (req, res) => {
   res.sendFile(
@@ -508,18 +414,13 @@ app.get('/', (req, res) => {
   );
 });
 
-// ==========================================
-// VERCEL + LOCAL SERVER SUPPORT
-// ==========================================
-
-// Vercel imports the Express app as a serverless handler.
-// Listen locally only when running outside Vercel.
+// ======================================
+// VERCEL / LOCAL SERVER
+// ======================================
 
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {
-    console.log(
-      `Professional Mailer running on port ${PORT}`
-    );
+    console.log(`Email sender running on port ${PORT}`);
   });
 }
 
