@@ -6,58 +6,58 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const app = express();
+
 const PORT = process.env.PORT || 3000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// ==========================================
+// CONFIGURATION
+// ==========================================
+
+const MAX_RECIPIENTS = 30;
+const CONCURRENCY = 3;
+const MAX_RETRIES = 2;
+
+// Shared SMTP pool rate: 3 messages per second
+const SMTP_RATE_LIMIT = 3;
+const SMTP_RATE_DELTA = 1000;
+
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Sending configuration
-const MAX_RECIPIENTS = 10;
-const CONCURRENCY = 2;
-const MAX_RETRIES = 2;
-const SEND_DELAY = 300;
+// ==========================================
+// HELPERS
+// ==========================================
 
-// Gmail SMTP transporter
-function createTransport(email, password) {
-  return nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 587,
-    secure: false,
-    requireTLS: true,
-
-    pool: true,
-    maxConnections: CONCURRENCY,
-    maxMessages: 100,
-
-    auth: {
-      user: email.trim(),
-      pass: password.replace(/\s/g, '')
-    },
-
-    connectionTimeout: 15000,
-    greetingTimeout: 15000,
-    socketTimeout: 60000
-  });
-}
-
-// Helpers
 function clean(value) {
-  return String(value || '').trim();
+  return String(value ?? '').trim();
 }
 
 function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function normalizeRecipient(item) {
   if (typeof item === 'string') {
     return {
       name: '',
-      email: item.trim()
+      email: clean(item)
     };
+  }
+
+  if (!item || typeof item !== 'object') {
+    return { name: '', email: '' };
   }
 
   return {
@@ -66,19 +66,21 @@ function normalizeRecipient(item) {
   };
 }
 
-function personalize(text, recipient) {
+function personalize(text, recipient, html = false) {
+  const name = recipient.name || 'there';
+
+  const safeName = html ? escapeHtml(name) : name;
+  const safeEmail = html
+    ? escapeHtml(recipient.email)
+    : recipient.email;
+
   return String(text || '')
-    .replaceAll('{Name}', recipient.name || 'there')
-    .replaceAll('{Email}', recipient.email);
+    .replaceAll('{Name}', safeName)
+    .replaceAll('{Email}', safeEmail);
 }
 
-function escapeHtml(text) {
-  return String(text)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function stripHtml(html) {
@@ -92,13 +94,32 @@ function stripHtml(html) {
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
     .trim();
 }
 
-// Stylish HTML email template
+// ==========================================
+// EMAIL STYLING
+// ==========================================
+
 function createStyledEmail(content, styles = {}) {
-  const fontFamily = styles.fontFamily || 'Arial, sans-serif';
-  const fontSize = Number(styles.fontSize) || 16;
+  const allowedFonts = [
+    'Arial, sans-serif',
+    'Verdana, sans-serif',
+    'Georgia, serif',
+    'Tahoma, sans-serif',
+    'Helvetica, sans-serif',
+    'Trebuchet MS, sans-serif'
+  ];
+
+  const fontFamily = allowedFonts.includes(styles.fontFamily)
+    ? styles.fontFamily
+    : 'Arial, sans-serif';
+
+  const requestedSize = Number(styles.fontSize) || 16;
+  const fontSize = Math.min(24, Math.max(12, requestedSize));
+
   const textColor = /^#[0-9a-fA-F]{6}$/.test(styles.textColor || '')
     ? styles.textColor
     : '#333333';
@@ -108,80 +129,97 @@ function createStyledEmail(content, styles = {}) {
       ? styles.backgroundColor
       : '#ffffff';
 
-  const safeAlignment = ['left', 'center', 'right'].includes(styles.alignment)
+  const alignment = ['left', 'center', 'right'].includes(
+    styles.alignment
+  )
     ? styles.alignment
     : 'left';
 
   return `
-  <!DOCTYPE html>
-  <html>
-  <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <style>
-      body {
-        margin: 0;
-        padding: 20px;
-        background: ${backgroundColor};
-        font-family: ${fontFamily};
-        color: ${textColor};
-        font-size: ${fontSize}px;
-        line-height: 1.7;
-      }
-
-      .email-content {
-        max-width: 650px;
-        margin: auto;
-        text-align: ${safeAlignment};
-        overflow-wrap: break-word;
-      }
-
-      h1 {
-        font-size: 28px;
-        font-weight: bold;
-        line-height: 1.3;
-      }
-
-      h2 {
-        font-size: 22px;
-        font-weight: bold;
-      }
-
-      h3 {
-        font-size: 18px;
-      }
-
-      p {
-        font-size: ${fontSize}px;
-        line-height: 1.7;
-        margin: 12px 0;
-      }
-
-      a {
-        color: #2563eb;
-      }
-
-      @media only screen and (max-width: 600px) {
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <style>
         body {
-          padding: 12px;
+          margin: 0;
+          padding: 20px;
+          background-color: ${backgroundColor};
+          font-family: ${fontFamily};
+          color: ${textColor};
+          font-size: ${fontSize}px;
+          line-height: 1.7;
         }
-      }
-    </style>
-  </head>
 
-  <body>
-    <div class="email-content">
-      ${content}
-    </div>
-  </body>
-  </html>`;
+        .email-content {
+          max-width: 650px;
+          margin: auto;
+          text-align: ${alignment};
+          overflow-wrap: break-word;
+        }
+
+        p {
+          font-size: ${fontSize}px;
+          line-height: 1.7;
+          margin: 12px 0;
+        }
+
+        a {
+          color: #2563eb;
+        }
+
+        @media only screen and (max-width: 600px) {
+          body {
+            padding: 12px;
+          }
+        }
+      </style>
+    </head>
+    <body>
+      <div class="email-content">
+        ${content}
+      </div>
+    </body>
+    </html>
+  `;
 }
 
-function wait(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+// ==========================================
+// GMAIL SMTP TRANSPORTER
+// ==========================================
+
+function createTransport(email, password) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 587,
+    secure: false,
+    requireTLS: true,
+
+    // Connection pooling
+    pool: true,
+    maxConnections: CONCURRENCY,
+    maxMessages: 100,
+
+    // Shared sending rate limit
+    rateLimit: SMTP_RATE_LIMIT,
+    rateDelta: SMTP_RATE_DELTA,
+
+    auth: {
+      user: email.trim(),
+      pass: password.replace(/\s/g, '')
+    },
+
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 60000
+  });
 }
 
-// Retry only known temporary SMTP response errors
+// ==========================================
+// SMTP RETRY SYSTEM
+// ==========================================
+
 async function sendWithRetry(transporter, mailOptions) {
   let lastError;
 
@@ -191,26 +229,45 @@ async function sendWithRetry(transporter, mailOptions) {
     } catch (error) {
       lastError = error;
 
-      const temporaryCodes = [421, 450, 451, 452];
-      const temporary = temporaryCodes.includes(
-        Number(error.responseCode)
-      );
+      const temporaryCodes = [
+        421,
+        450,
+        451,
+        452,
+        454
+      ];
 
-      if (!temporary || attempt === MAX_RETRIES) {
+      const temporaryNetworkErrors = [
+        'ETIMEDOUT',
+        'ECONNECTION',
+        'ESOCKET',
+        'ECONNRESET',
+        'EAI_AGAIN'
+      ];
+
+      const isTemporary =
+        temporaryCodes.includes(Number(error.responseCode)) ||
+        temporaryNetworkErrors.includes(error.code);
+
+      if (!isTemporary || attempt === MAX_RETRIES) {
         break;
       }
 
-      await wait(1200 * (attempt + 1));
+      // Exponential backoff
+      await wait(1000 * Math.pow(2, attempt));
     }
   }
 
   throw lastError;
 }
 
-// Gmail verification
+// ==========================================
+// GMAIL VERIFICATION API
+// ==========================================
+
 app.post('/api/verify', async (req, res) => {
-  const email = clean(req.body.email);
-  const appPassword = clean(req.body.appPassword);
+  const email = clean(req.body?.email);
+  const appPassword = clean(req.body?.appPassword);
 
   if (!isValidEmail(email) || !appPassword) {
     return res.status(400).json({
@@ -238,29 +295,33 @@ app.post('/api/verify', async (req, res) => {
   }
 });
 
-// Email sending API
+// ==========================================
+// EMAIL SENDING API
+// ==========================================
+
 app.post('/api/send', async (req, res) => {
-  const {
-    email,
-    appPassword,
-    senderName,
-    subject,
-    messageBody,
-    recipients,
-    isHtml,
-    consent,
-    styles
-  } = req.body;
+  const data = req.body || {};
 
-  const gmail = clean(email);
-  const password = clean(appPassword);
-  const mailSubject = clean(subject);
-  const body = String(messageBody || '');
+  const gmail = clean(data.email);
+  const password = clean(data.appPassword);
+  const senderName = clean(data.senderName)
+    .replace(/["\r\n]/g, '');
 
+  const subject = clean(data.subject)
+    .replace(/[\r\n]/g, ' ');
+
+  const body = String(data.messageBody || '');
+
+  const recipients = data.recipients;
+  const isHtml = data.isHtml === true;
+  const consent = data.consent;
+  const styles = data.styles || {};
+
+  // Basic validation
   if (
     !isValidEmail(gmail) ||
     !password ||
-    !mailSubject ||
+    !subject ||
     !body.trim()
   ) {
     return res.status(400).json({
@@ -269,6 +330,7 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
+  // Consent validation
   if (consent !== true) {
     return res.status(400).json({
       success: false,
@@ -290,61 +352,79 @@ app.post('/api/send', async (req, res) => {
     });
   }
 
+  // Normalize recipients
   const validRecipients = recipients
     .map(normalizeRecipient)
     .filter(r => isValidEmail(r.email));
 
-  if (!validRecipients.length) {
+  if (validRecipients.length === 0) {
     return res.status(400).json({
       success: false,
       error: 'No valid email addresses found'
     });
   }
 
-  // Remove duplicate email addresses
+  // Remove duplicates
   const uniqueRecipients = [
     ...new Map(
-      validRecipients.map(r => [r.email.toLowerCase(), r])
+      validRecipients.map(r => [
+        r.email.toLowerCase(),
+        r
+      ])
     ).values()
   ];
 
   const transporter = createTransport(gmail, password);
-  const results = [];
+
+  const results = new Array(uniqueRecipients.length);
 
   try {
+    // Check SMTP connection
     await transporter.verify();
 
     let nextIndex = 0;
 
+    // Controlled parallel workers
     async function worker() {
-      while (nextIndex < uniqueRecipients.length) {
+      while (true) {
         const index = nextIndex++;
+
+        if (index >= uniqueRecipients.length) {
+          break;
+        }
+
         const recipient = uniqueRecipients[index];
 
-        const personalizedSubject =
-          personalize(mailSubject, recipient);
+        const personalizedSubject = personalize(
+          subject,
+          recipient
+        );
 
-        const personalizedBody =
-          personalize(body, recipient);
+        const personalizedBody = personalize(
+          body,
+          recipient,
+          isHtml
+        );
 
         let htmlContent;
 
-        if (isHtml === true) {
+        if (isHtml) {
           htmlContent = createStyledEmail(
             personalizedBody,
-            styles || {}
+            styles
           );
         } else {
           htmlContent = createStyledEmail(
-            `<p>${escapeHtml(personalizedBody).replace(/\r?\n/g, '<br>')}</p>`,
-            styles || {}
+            `<p>${escapeHtml(personalizedBody)
+              .replace(/\r?\n/g, '<br>')}</p>`,
+            styles
           );
         }
 
         try {
-          await sendWithRetry(transporter, {
+          const info = await sendWithRetry(transporter, {
             from: senderName
-              ? `"${clean(senderName).replace(/["\r\n]/g, '')}" <${gmail}>`
+              ? `"${senderName}" <${gmail}>`
               : gmail,
 
             to: recipient.email,
@@ -352,7 +432,7 @@ app.post('/api/send', async (req, res) => {
 
             subject: personalizedSubject,
 
-            text: isHtml === true
+            text: isHtml
               ? stripHtml(personalizedBody)
               : personalizedBody,
 
@@ -365,7 +445,8 @@ app.post('/api/send', async (req, res) => {
 
           results[index] = {
             success: true,
-            recipient: recipient.email
+            recipient: recipient.email,
+            messageId: info.messageId
           };
 
         } catch (error) {
@@ -375,26 +456,30 @@ app.post('/api/send', async (req, res) => {
             error: error.message
           };
         }
-
-        await wait(SEND_DELAY);
       }
     }
 
-    // Controlled parallel sending
     const workerCount = Math.min(
       CONCURRENCY,
       uniqueRecipients.length
     );
 
     await Promise.all(
-      Array.from({ length: workerCount }, () => worker())
+      Array.from(
+        { length: workerCount },
+        () => worker()
+      )
     );
 
-    const sent = results.filter(r => r?.success).length;
+    // Final report
+    const sent = results.filter(
+      result => result?.success
+    ).length;
+
     const failed = results.length - sent;
 
-    return res.json({
-      success: true,
+    return res.status(200).json({
+      success: failed === 0,
       total: results.length,
       sent,
       failed,
@@ -413,15 +498,29 @@ app.post('/api/send', async (req, res) => {
   }
 });
 
-// Homepage
+// ==========================================
+// HOMEPAGE
+// ==========================================
+
 app.get('/', (req, res) => {
   res.sendFile(
     path.join(__dirname, 'public', 'index.html')
   );
 });
 
-app.listen(PORT, () => {
-  console.log(`Professional Mailer running on port ${PORT}`);
-});
+// ==========================================
+// VERCEL + LOCAL SERVER SUPPORT
+// ==========================================
+
+// Vercel imports the Express app as a serverless handler.
+// Listen locally only when running outside Vercel.
+
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(
+      `Professional Mailer running on port ${PORT}`
+    );
+  });
+}
 
 export default app;
