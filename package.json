@@ -1,14 +1,16 @@
 
 {
-  "name": "printed-style-mailer",
+  "name": "gmail-mailer",
   "version": "1.0.0",
+  "private": true,
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "vercel dev"
   },
   "dependencies": {
-    "dotenv": "^16.4.5",
-    "express": "^4.21.2",
     "nodemailer": "^6.10.0"
+  },
+  "devDependencies": {
+    "vercel": "^39.2.0"
   }
 }
